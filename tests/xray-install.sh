@@ -37,15 +37,8 @@ exit 0
 MOCK
 cat > "$MOCK_BIN/dpkg" <<'MOCK'
 #!/usr/bin/env bash
-# Only the HTTP/2 boundary versions exercised by this test are needed.
-[[ ${1:-} == --compare-versions && $# -eq 4 ]] || exit 2
-case "$2:$3:$4" in
-    1.25.0:ge:1.25.1) exit 1 ;;
-    1.25.0:lt:1.25.1) exit 0 ;;
-    1.25.1:ge:1.25.1) exit 0 ;;
-    1.25.1:lt:1.25.1) exit 1 ;;
-    *) exit 2 ;;
-esac
+[[ $# -eq 4 && $1 == --compare-versions ]] || exit 2
+python3 -I -c 'import operator, sys; v=lambda s: tuple(map(int,s.split("."))); sys.exit(not {"ge": operator.ge, "lt": operator.lt}[sys.argv[2]](v(sys.argv[1]),v(sys.argv[3])))' "$2" "$3" "$4"
 MOCK
 cat > "$MOCK_BIN/systemctl" <<'MOCK'
 #!/usr/bin/env bash
@@ -135,6 +128,13 @@ assert o["streamSettings"]["grpcSettings"]["serviceName"] == "grpc-service"
 ' || fail 'client JSON is incorrect'
 pass 'client JSON generation'
 
+if python3 -I -c 'import socket; s=socket.socket(socket.AF_INET6); s.bind(("::", 0))' 2>/dev/null; then
+    can_bind_ipv6 || fail 'IPv6 bind probe rejected a usable wildcard socket'
+else
+    if can_bind_ipv6; then fail 'IPv6 bind probe accepted an unavailable wildcard socket'; fi
+fi
+pass 'IPv6 probe matches local socket capability'
+can_bind_ipv6() { [[ ${MOCK_IPV6:-1} == 1 ]]; }
 HTTP_CONF=$(render_nginx 'example.test') || fail 'HTTP render_nginx failed'
 contains "$HTTP_CONF" 'listen 80' || fail 'HTTP config does not listen on port 80'
 contains "$HTTP_CONF" 'server_name example.test' || fail 'HTTP config lacks server_name'
@@ -156,6 +156,34 @@ for directive in 'client_body_timeout 1h;' 'grpc_read_timeout 1h;' 'grpc_send_ti
 done
 contains "$NGINX_NEW" 'location /grpc-service' || fail 'gRPC service path was not rendered'
 pass 'Nginx HTTP/2 version boundary and gRPC proxy directives'
+
+not_contains "$HTTP_CONF" 'keepalive_timeout' || fail 'HTTPS timeout leaked into HTTP bootstrap site'
+for version in 1.18.0 1.19.6 1.19.7 1.25.1; do
+    config=$(MOCK_NGINX_VERSION=$version render_nginx example.test grpc-service)
+    contains "${config#*listen 443 ssl}" 'keepalive_timeout 300s;' || fail "missing HTTPS keepalive on $version"
+    case $version in
+        1.18.0|1.19.6) contains "$config" 'http2_idle_timeout 300s;' || fail "missing legacy H2 timeout on $version" ;;
+        *) not_contains "$config" 'http2_idle_timeout' || fail "obsolete H2 directive on $version" ;;
+    esac
+done
+pass '300s HTTPS keepalive with legacy HTTP/2 idle timeout only before 1.19.7'
+
+contains "$HTTP_CONF" 'listen [::]:80;' && contains "$NGINX_NEW" 'listen [::]:443 ssl;' && contains "$NGINX_OLD" 'listen [::]:443 ssl http2;' || fail 'missing dual-stack listener'
+for service in '' grpc-service; do
+    config=$(MOCK_IPV6=0 render_nginx example.test "$service")
+    not_contains "$config" '[::]' && contains "$config" 'listen 80;' || fail 'incorrect IPv4-only HTTP listener'
+    if [[ -n $service ]]; then contains "$config" 'listen 443 ssl;' || fail 'missing IPv4 HTTPS listener'; fi
+done
+(
+    NGINX_CONF_DIR="$TMP_DIR/nginx"
+    mkdir -p "$NGINX_CONF_DIR/sites-enabled" "$NGINX_CONF_DIR/sites-available"
+    printf '    listen [::]:80 default_server;\n' > "$NGINX_CONF_DIR/sites-available/default"
+    ln -s ../sites-available/default "$NGINX_CONF_DIR/sites-enabled/default"
+    if msg=$(MOCK_IPV6=0 MOCK_NGINX_TEST_STATUS=1 nginx_config_ok 2>&1); then fail 'Nginx test failure ignored'; fi
+    contains "$msg" 'sites-enabled/default' && contains "$msg" '1:    listen [::]:80 default_server;' || fail 'missing IPv6 conflict location'
+    [[ -L $NGINX_CONF_DIR/sites-enabled/default ]] && grep -Fxq '    listen [::]:80 default_server;' "$NGINX_CONF_DIR/sites-available/default" || fail 'modified packaged default site'
+)
+pass 'dual-stack and IPv4-only listeners, existing site conflict diagnostics'
 
 # Mock command outcomes and capture service actions for transactional apply tests.
 MOCK_SYSTEMCTL_LOG="$TMP_DIR/systemctl.log"
@@ -284,6 +312,28 @@ verify_local example.test || fail 'healthy local endpoint rejected'
 if (MOCK_HTTP_VERSION=1.1 verify_local example.test) 2>/dev/null; then fail 'HTTP/1.1 fallback accepted'; fi
 if (MOCK_BIND=0.0.0.0 verify_local example.test) 2>/dev/null; then fail 'public Xray backend accepted'; fi
 pass 'local endpoint checks: loopback, TLS hostname, HTTP/2 and site content'
+
+(
+    waits="$TMP_DIR/listener-waits"
+    sleep() { [[ $1 == 1 ]] || fail 'unexpected retry interval'; printf x >> "$waits"; }
+    systemctl() { [[ $* == 'is-active --quiet xray' && ( $mode != stopped || ! -s $waits ) ]]; }
+    ss() {
+        case $mode in
+            delayed) if [[ $(<"$waits") == xx ]]; then printf 'LISTEN 0 4096 127.0.0.1:44222 *:*\n'; fi ;;
+            timeout|stopped) return 0 ;;
+            mixed) printf 'LISTEN 0 4096 %s *:*\n' 127.0.0.1:44222 '[::]:44222' ;;
+            error) return 1 ;;
+        esac
+    }
+    for mode in delayed timeout mixed stopped error; do
+        : > "$waits"
+        if (wait_xray_listener) 2>/dev/null; then [[ $mode == delayed ]] || fail "$mode accepted";
+        else [[ $mode != delayed ]] || fail 'delayed listener rejected'; fi
+        case $mode in delayed) expected=xx ;; timeout) expected=xxxxxxxxxx ;; stopped) expected=x ;; *) expected='' ;; esac
+        [[ $(<"$waits") == "$expected" ]] || fail "unexpected wait in $mode case"
+    done
+)
+pass 'bounded Xray readiness wait and immediate failure on unsafe listeners or service errors'
 
 mock_timezone=Etc/UTC
 timezone_writes=0

@@ -81,12 +81,31 @@ check_ports() {
     done
 }
 
+can_bind_ipv6() {
+    perl -MSocket=AF_INET6,SOCK_STREAM,sockaddr_in6,inet_pton -e '
+        socket(my $s, AF_INET6, SOCK_STREAM, 0) or exit 1;
+        bind($s, sockaddr_in6(0, inet_pton(AF_INET6, "::"))) or exit 1;
+    '
+}
+
+report_ipv6_listeners() {
+    can_bind_ipv6 && return 0
+    local file matches
+    for file in "$NGINX_CONF_DIR/nginx.conf" "$NGINX_CONF_DIR"/conf.d/*.conf "$NGINX_CONF_DIR"/sites-enabled/*; do
+        [[ -f $file ]] || continue
+        if matches=$(grep -nE '^[[:space:]]*listen[[:space:]]+\[' "$file"); then
+            log "本机无法绑定 IPv6，请核对 $file 中的监听配置：$matches"
+        fi
+    done
+}
+
 render_nginx() {
-    local domain=$1 service=${2:-} version suffix=' http2' http2=''
+    local domain=$1 service=${2:-} version suffix=' http2' http2='' idle='' v6_http='' v6_https=''
+    if can_bind_ipv6; then v6_http='listen [::]:80;'; fi
     cat <<EOF
 server {
     listen 80;
-    listen [::]:80;
+    $v6_http
     server_name $domain;
     root $WEB_ROOT/$domain;
     location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; }
@@ -97,14 +116,19 @@ EOF
     fi
     version=$(nginx -v 2>&1)
     [[ $version =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] || die "无法识别 Nginx 版本：$version"
-    if dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.25.1; then suffix=''; http2='http2 on;'; fi
+    version=${BASH_REMATCH[1]}
+    if dpkg --compare-versions "$version" ge 1.25.1; then suffix=''; http2='http2 on;'; fi
+    if dpkg --compare-versions "$version" lt 1.19.7; then idle='http2_idle_timeout 300s;'; fi
+    if [[ -n $v6_http ]]; then v6_https="listen [::]:443 ssl$suffix;"; fi
     cat <<EOF
     location / { return 301 https://$domain\$request_uri; }
 }
 server {
     listen 443 ssl$suffix;
-    listen [::]:443 ssl$suffix;
+    $v6_https
     $http2
+    keepalive_timeout 300s;
+    $idle
     server_name $domain;
     root $WEB_ROOT/$domain;
     ssl_certificate $SSL_DIR/$domain.fullchain.cer;
@@ -156,7 +180,7 @@ EOF
 nginx_config_ok() {
     local result
     if ! result=$(nginx -t 2>&1) || [[ $result == *'conflicting server name'* ]]; then
-        log "$result"; return 1
+        log "$result"; report_ipv6_listeners; return 1
     fi
 }
 
@@ -180,6 +204,7 @@ activate_config() {
         return 1
     fi
     if systemctl "$action" "$service" && systemctl is-active --quiet "$service"; then return 0; fi
+    if [[ $service == nginx ]]; then report_ipv6_listeners; fi
     restore_config "$backup/previous" "$target" || { log "配置恢复失败，备份在 $backup"; return 1; }
     if $active; then
         if systemctl is-active --quiet "$service"; then systemctl "$action" "$service" || log "请检查 $service 的运行状态。"
@@ -230,11 +255,24 @@ enable_bbr() {
     (set -C; printf '%s = bbr\n%s = fq\n' "$cc" "$q" > "$file") || log 'BBR + fq 已生效，但持久化失败。'
 }
 
+wait_xray_listener() {
+    local attempt listeners
+    for ((attempt=0; attempt<=10; attempt++)); do
+        systemctl is-active --quiet xray || die 'Xray 服务已退出，请检查 journalctl -u xray。'
+        listeners=$(ss -H -ltn 'sport = :44222') || die '无法查询 TCP 44222 监听状态。'
+        if [[ -n $listeners ]]; then
+            [[ $(awk '{print $4}' <<< "$listeners") == 127.0.0.1:44222 ]] || die 'Xray 未按预期仅监听 127.0.0.1:44222。'
+            return 0
+        fi
+        if (( attempt < 10 )); then sleep 1; fi
+    done
+    die '等待 10 秒后 Xray 仍未监听 127.0.0.1:44222，请检查 journalctl -u xray。'
+}
+
 verify_local() {
-    local domain=$1 listeners http_version
-    systemctl is-active --quiet nginx && systemctl is-active --quiet xray || die '本机服务状态异常。'
-    listeners=$(ss -H -ltn 'sport = :44222')
-    [[ $(awk '{print $4}' <<< "$listeners") == 127.0.0.1:44222 ]] || die 'Xray 未按预期仅监听 127.0.0.1:44222。'
+    local domain=$1 http_version
+    systemctl is-active --quiet nginx || die 'Nginx 服务未运行。'
+    wait_xray_listener
     http_version=$(curl -fsS --max-time 10 --retry 3 --retry-delay 1 --retry-all-errors --noproxy '*' --tlsv1.3 --http2 --resolve "$domain:443:127.0.0.1" \
         "https://$domain/" -o "$WORK_DIR/served.html" -w '%{http_version}')
     [[ $http_version == 2 ]] || die 'HTTPS 未协商到 gRPC 所需的 HTTP/2。'
@@ -272,7 +310,10 @@ main() {
     apt-get update
     if ! command -v ss >/dev/null; then apt-get install -y --no-install-recommends iproute2; fi
     check_ports
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-install-recommends nginx ca-certificates curl openssl unzip cron logrotate qrencode dnsutils procps tzdata
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-install-recommends nginx ca-certificates curl openssl unzip cron logrotate qrencode dnsutils procps tzdata; then
+        report_ipv6_listeners
+        die 'apt 安装依赖失败，请核对上方软件包及监听配置诊断。'
+    fi
     configure_timezone
     systemctl enable --now cron
     systemctl enable nginx
