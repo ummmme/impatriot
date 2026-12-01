@@ -1,677 +1,356 @@
 #!/usr/bin/env bash
-# 一键安装xray: 不支持低于Ubuntu22.04以下版本，不支持低于Debian 12以下版本;
-#0. 前言：必须先在dns服务商将域名指向新开的服务器，再在服务器上执行本脚本
-#1. 编译安装Nginx + openssl(LTS 版本)，强制使用TLS1.3
-#2. 申请证书：acme.sh 并自动更新
-#3. 安装xray 并使用 vless + grpc 模式
-#4. 安装完成后，将生成的客户端配置下载到本地导入GUI工具即可
+set -euo pipefail
 
-#------------------------------------------------------------------
-#变量
-FRONTPAGE_INDEX=0
-XRAY_VERSION="25.8.3"
-NGINX_VERSION="1.26.3"
-OPENSSL_VERSION="3.0.17"
-REPO_ADDR="https://raw.githubusercontent.com/ummmme/impatriot"
-GEO_FILES_DOWNLOAD="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/"
-PROXY_DOMAIN_CERT_FILE="/usr/local/nginx/ssl/${PROXY_DOMAIN}.fullchain.cer"
-PROXY_DOMAIN_KEY_FILE="/usr/local/nginx/ssl/${PROXY_DOMAIN}.key"
-#------------------------------------------------------------------
+NGINX_CONF_DIR=/etc/nginx
+XRAY_CONF_DIR=/usr/local/etc/xray
+XRAY_BIN=/usr/local/bin/xray
+WEB_ROOT=/var/www
+SSL_DIR=/etc/nginx/ssl
+CLIENT_DIR=/root/xray-clients
+WORK_DIR=''
+LOG_FILE=''
 
-#说明
-showUsage() {
-cat 1>&2 <<EOF
-*-----------------------------------------------------------------------
-xray 一键安装脚本，自动安装XRAY, nginx, 自动申请证书，自动更新证书，自动生成nginx+vless+grpc+tls1.3模式的服务端和客户端配置
-注意： 使用本脚本前必须先将域名指向这台服务器，
-注意： 请使用 root 执行本脚本
-*-----------------------------------------------------------------------
+usage() {
+    printf '用法：sudo bash %s [域名 证书联系邮箱]\n' "$0"
+    printf '首次部署 Nginx + Xray (VLESS/gRPC/TLS)，支持 Debian 12+ 和 Ubuntu 22.04+。\n'
+}
+
+log() {
+    printf '%s\n' "$*" >&2
+    if [[ -n $LOG_FILE ]]; then printf '%s %s\n' "$(date '+%F %T%z')" "$*" >> "$LOG_FILE"; fi
+}
+die() { log "错误：$*"; exit 1; }
+exists() { [[ -e $1 || -L $1 ]]; }
+
+finish() {
+    local rc=$?
+    if (( rc == 0 )); then
+        rm -rf -- "$WORK_DIR"
+    else
+        log "部署未完成（退出码 $rc）。诊断和配置备份保留在 $WORK_DIR（仅 root 可读）。"
+    fi
+}
+
+check_host() {
+    [[ $(uname -s) == Linux && $EUID == 0 && -d /run/systemd/system ]] || die '请在使用 systemd 的 Linux VPS 上以 root 身份运行。'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case "$ID" in
+        debian) dpkg --compare-versions "$VERSION_ID" ge 12 || die '需要 Debian 12+。' ;;
+        ubuntu) dpkg --compare-versions "$VERSION_ID" ge 22.04 || die '需要 Ubuntu 22.04+。' ;;
+        *) die '仅支持 Debian 12+ 或 Ubuntu 22.04+。' ;;
+    esac
+}
+
+validate_inputs() {
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    (( ${#1} <= 253 )) && [[ $1 =~ ^${label}(\.${label})+$ && ! $1 =~ ^[0-9.]+$ ]] || die '请输入有效的 DNS 域名，不带协议或路径。'
+    [[ $2 != -* && $2 =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '证书联系邮箱无效。'
+}
+
+check_fresh_install() {
+    local domain=$1 path binary unit
+    for path in /usr/local/nginx /etc/xray "$XRAY_CONF_DIR" "$XRAY_BIN" \
+        "/etc/systemd/system/xray.service.d" "$NGINX_CONF_DIR/conf.d/$domain.conf" \
+        "$WEB_ROOT/$domain" "$SSL_DIR/$domain.key" "$SSL_DIR/$domain.fullchain.cer" \
+        "$CLIENT_DIR/$domain.json" "/root/.acme.sh/$domain" "/root/.acme.sh/${domain}_ecc"; do
+        exists "$path" && die "发现已有部署或同名文件：$path。请保留原配置并单独迁移。"
+    done
+    unit=$(systemctl show -p LoadState --value xray.service) || [[ $unit == not-found ]] || die '无法查询 xray.service。'
+    [[ $unit == not-found ]] && ! command -v xray >/dev/null || die '检测到已有 Xray，不改动配置或客户端凭据。'
+    if binary=$(command -v nginx); then
+        [[ $(readlink -f "$binary") == /usr/sbin/nginx ]] && dpkg-query -S /usr/sbin/nginx >/dev/null 2>&1 || die '检测到非发行版 Nginx，请先单独迁移。'
+    fi
+    if exists /etc/systemd/system/nginx.service; then die '发现自定义 nginx.service，请先核对迁移方案。'; fi
+}
+
+check_ports() {
+    local port listeners row pid pids exe
+    for port in 80 443 44222; do
+        listeners=$(ss -H -ltnp "sport = :$port") || die "无法查询端口 $port。"
+        [[ -n $listeners ]] || continue
+        [[ $port != 44222 ]] || die 'Xray 后端端口 44222 已有监听。'
+        while IFS= read -r row; do
+            pids=$(grep -oE 'pid=[0-9]+' <<< "$row") || die "无法识别端口 $port 的占用者。"
+            for pid in $pids; do
+                exe=$(readlink "/proc/${pid#pid=}/exe") || die "无法识别端口 $port 的占用者。"
+                [[ $exe == /usr/sbin/nginx ]] || die "端口 $port 正由 $exe 使用。"
+                dpkg-query -S "$exe" >/dev/null 2>&1 || die "端口 $port 不属于发行版 Nginx。"
+            done
+        done <<< "$listeners"
+    done
+}
+
+can_bind_ipv6() {
+    perl -MSocket=AF_INET6,SOCK_STREAM,sockaddr_in6,inet_pton -e '
+        socket(my $s, AF_INET6, SOCK_STREAM, 0) or exit 1;
+        bind($s, sockaddr_in6(0, inet_pton(AF_INET6, "::"))) or exit 1;
+    '
+}
+
+report_ipv6_listeners() {
+    can_bind_ipv6 && return 0
+    local file matches
+    for file in "$NGINX_CONF_DIR/nginx.conf" "$NGINX_CONF_DIR"/conf.d/*.conf "$NGINX_CONF_DIR"/sites-enabled/*; do
+        [[ -f $file ]] || continue
+        if matches=$(grep -nE '^[[:space:]]*listen[[:space:]]+\[' "$file"); then
+            log "本机无法绑定 IPv6，请核对 $file 中的监听配置：$matches"
+        fi
+    done
+}
+
+render_nginx() {
+    local domain=$1 service=${2:-} version suffix=' http2' http2='' idle='' v6_http='' v6_https=''
+    if can_bind_ipv6; then v6_http='listen [::]:80;'; fi
+    cat <<EOF
+server {
+    listen 80;
+    $v6_http
+    server_name $domain;
+    root $WEB_ROOT/$domain;
+    location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; }
 EOF
+    if [[ -z $service ]]; then
+        printf '    location / { try_files $uri $uri/ =404; }\n}\n'
+        return
+    fi
+    version=$(nginx -v 2>&1)
+    [[ $version =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] || die "无法识别 Nginx 版本：$version"
+    version=${BASH_REMATCH[1]}
+    if dpkg --compare-versions "$version" ge 1.25.1; then suffix=''; http2='http2 on;'; fi
+    if dpkg --compare-versions "$version" lt 1.19.7; then idle='http2_idle_timeout 300s;'; fi
+    if [[ -n $v6_http ]]; then v6_https="listen [::]:443 ssl$suffix;"; fi
+    cat <<EOF
+    location / { return 301 https://$domain\$request_uri; }
 }
-
-#彩色输出
-RED="\033[31m"
-GREEN="\033[32m"
-YELLOW="\033[33m"
-BLUE="\033[34m"
-PLAIN="\033[0m"
-
-printr() {
-    echo -e "\033[32m====================================================================================\033[0m";
-    echo -e "\033[32m$1\033[0m"
-    echo -e "\033[32m====================================================================================\033[0m";
-}
-
-# 生成随机数字
-rand(){
-    min=$1
-    max=$(($2-$min+1))
-    num=$(cat /proc/sys/kernel/random/uuid | cksum | awk -F ' ' '{print $1}')
-    echo $(($num%$max+$min))
-}
-
-#生成随机长度的字符串,默认为5到8位
-randStr() {
-    len=$(rand 5 8);
-    echo $(date +%s%N | md5sum | head -c "${len}");
-}
-
-#确保以root用户运行
-if [ "$(id -u)" != "0" ]; then
-   echo -e "${RED}错误：该脚本必须以root用户身份运行！${PLAIN}" 1>&2
-   exit 1
-fi
-
-#等待输入域名，开始安装
-clear
-showUsage;
-# shellcheck disable=SC2116
-read -p "请输入您的域名，确保已经指向当前服务器：" PROXY_DOMAIN;
-
-
-#判断域名有效性(兼容GCP等使用弹性IP的云服务器，只需要获取公网出口的IP地址即可，忽略代理层)
-PUBLIC_IP=$(curl whatismyip.akamai.com);
-DOMAIN_IP=$(ping -c 1 ${PROXY_DOMAIN} | sed -n "1p" | awk -F '(' '{print $2}'| awk -F ')' '{print $1}');
-
-if [[ "${PUBLIC_IP}" != "${DOMAIN_IP}" ]]; then
-    printr "[ERROR]:  域名:${PROXY_DOMAIN} 没有指向当前服务器，请检查后重试";
-    exit 1;
-fi
-
-#下载Nginx与Openssl的安装文件(暂不做签名比对)
-wget -c https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz -O /usr/local/nginx-${NGINX_VERSION}.tar.gz
-if [ ! -f "/usr/local/nginx-${NGINX_VERSION}.tar.gz" ]; then
-    printr "下载nginx失败，请重试"
-    exit 1;
-fi
-
-wget -c https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz  -O /usr/local/openssl-${OPENSSL_VERSION}.tar.gz
-if [ ! -f "/usr/local/openssl-${OPENSSL_VERSION}.tar.gz" ]; then
-    printr "下载openssl失败，请重试"
-    exit 1;
-fi
-
-#-----------------------------------------------------------------------------------------------------------------------
-# 请勿修改以下配置
-#-----------------------------------------------------------------------------------------------------------------------
-#1. 更新系统
-printr "0. UPDATING SYSTEM"
-apt update -qq && apt upgrade -yqq
-apt install -yqq build-essential libpcre3 libpcre3-dev zlib1g-dev unzip git dnsutils vim net-tools tcl tk perl expect bc htop qrencode socat
-if [ $? -ne 0 ]; then
-    echo -e "${RED}错误：安装必要工具失败。请检查您的网络连接或系统源。${PLAIN}"
-    exit 1
-fi
-
-#2. 验证：
-#2.1 系统版本 Debian12+， Ubuntu22.04+
-printr "1. CHECKING SYSTEM VERSION";
-curSysName=$(cat /etc/os-release | grep -w NAME | awk -F '=' '{print $2}' | tr -d '"');
-curSysVer=$(cat /etc/os-release | grep -w VERSION_ID | awk -F '=' '{print $2}' | tr -d '"');
-if [[ $curSysName == 'Debian GNU/Linux' ]] && [ $(echo "$curSysVer >= 12" |bc) -eq 1 ] ; then
-  printr "OK, System Debian 12+ Matched";
-elif  [[ $curSysName == 'Ubuntu' ]] && [ $(echo "$curSysVer >= 22"|bc) -eq 1 ] ; then
-  printr "OK, System Ubuntu 22.04+ Matched";
-else
-  printr "[ERROR] System Version is too old to install. Require Version： Debian 12+ or Ubuntu 22.04+"
-fi
-
-#UUID
-UUID=`cat /proc/sys/kernel/random/uuid`;
-
-#使用随机字符串作为XRAY流量入口
-XRAY_PATH=`randStr`;
-
-printr "2. SYSTEM CONFIG";
-timedatectl set-timezone Asia/Shanghai
-
-cat >> ~/.bashrc << EOF
-alias egrep='egrep --color=auto'
-alias fgrep='fgrep --color=auto'
-alias grep='grep --color=auto'
-alias l='ls -CF'
-alias la='ls -A'
-alias ll='ls -alF'
-alias ls='ls --color=auto'
-EOF
-source ~/.bashrc
-
-touch ~/.vimrc
-echo 'syntax on' >> ~/.vimrc
-echo 'set nu' >> ~/.vimrc
-echo 'set mouse=""' >> ~/.vimrc
-
-#4. 编译安装Nginx，开启tls1.3支持
-cd /usr/local || exit 1;
-mkdir -p /var/log/nginx
-
-#4.1.1 安装依赖
-# 检查 www-data 用户和组是否存在，不存在则创建
-if ! getent group www-data > /dev/null; then
-    /usr/sbin/groupadd www-data
-fi
-if ! getent passwd www-data > /dev/null; then
-    /usr/sbin/useradd -s /sbin/nologin -g www-data www-data
-fi
-
-#4.1.2 安装openssl
-tar zxf openssl-${OPENSSL_VERSION}.tar.gz && rm openssl-${OPENSSL_VERSION}.tar.gz
-
-#4.1.3 下载nginx
-tar zxf nginx-${NGINX_VERSION}.tar.gz && rm nginx-${NGINX_VERSION}.tar.gz
-cd nginx-${NGINX_VERSION} || exit 1;
-
-#编译
-printr "4. CONFIGURING NGINX"
-./configure --user=www-data \
---group=www-data \
---prefix=/usr/local/nginx \
---pid-path=/run/nginx.pid \
---with-openssl=/usr/local/openssl-${OPENSSL_VERSION} \
---with-http_v2_module \
---with-http_ssl_module \
---with-http_gzip_static_module \
---with-http_stub_status_module \
---with-http_sub_module \
---with-stream \
---with-stream_ssl_module \
-> /tmp/nginx_conf.log
-
-#安装
-printr "5. INSTALLING NGINX"
-make > /tmp/nginx_make.log && make install > /tmp/nginx_make_install.log
-
-#快捷方式
-if [ ! -f "/usr/sbin/nginx" ]; then
-  ln -s /usr/local/nginx/sbin/nginx /usr/sbin/nginx
-else
-  rm -f /usr/sbin/nginx && ln -s /usr/local/nginx/sbin/nginx /usr/sbin/nginx
-fi  
-
-#Nginx注册服务(注意：Ubuntu的systemd路径与centos不一致，此处为Ubuntu)
-cat > /etc/systemd/system/nginx.service << \EOF
-[Unit]
-Description=Nginx - high performance web server
-Documentation=http://nginx.org/en/docs/
-After=network.target remote-fs.target nss-lookup.target
-
-[Service]
-Type=forking
-PIDFile=/run/nginx.pid
-ExecStartPre=/usr/local/nginx/sbin/nginx -t -c /usr/local/nginx/conf/nginx.conf
-ExecStart=/usr/local/nginx/sbin/nginx -c /usr/local/nginx/conf/nginx.conf
-ExecReload=/bin/kill -s HUP $(cat /run/nginx.pid)
-ExecStop=/bin/kill -s QUIT $(cat /run/nginx.pid)
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# 启动nginx
-printr "6. STARTING NGINX"
-systemctl start nginx
-
-if ! pgrep -x "nginx"; then
-    printr "ERROR: NGINX SERVICE NOT START";
-    journalctl -u nginx;
-    exit 1;
-fi
-
-#4.2 配置nginx默认主页
-printr "7. CONFIGURING NGINX WEB PAGE"
-mkdir -p /export/www/${PROXY_DOMAIN}
-curl -f -L -sS ${REPO_ADDR}/master/404/${FRONTPAGE_INDEX}.html > /export/www/${PROXY_DOMAIN}/index.html
-sed -i "s/domainName/${PROXY_DOMAIN}/g" /export/www/${PROXY_DOMAIN}/index.html
-chmod -R 777 /export/www/${PROXY_DOMAIN}
-
-mv /usr/local/nginx/conf/nginx.conf /usr/local/nginx/conf/nginx.conf.bak
-cat >  /usr/local/nginx/conf/nginx.conf << EOF
-user  www-data;
-worker_processes  auto;
-error_log  /var/log/nginx/error.log warn; # 使用标准日志路径
-pid        /run/nginx.pid;
-worker_rlimit_nofile 65535;
-
-events {
-    use epoll;
-    worker_connections  8192;
-    multi_accept on;
-}
-
-http {
-    include       mime.types;
-    default_type  application/octet-stream;
-
-    access_log  off;
-    charset utf-8;
-    client_header_buffer_size 32k; #上传文件大小限制
-    large_client_header_buffers 4 64k; #设定请求缓
-    client_max_body_size 8m; #设定请求缓存大小
-
-    sendfile        on;
-    tcp_nopush      on;
-    tcp_nodelay     on;
-
-    keepalive_timeout  60;
-
-    #站点配置
-    server {
-        listen  80;
-        server_name ${PROXY_DOMAIN};
-        root    /export/www/${PROXY_DOMAIN};
-        index   index.html index.htm index.php;
+server {
+    listen 443 ssl$suffix;
+    $v6_https
+    $http2
+    keepalive_timeout 300s;
+    $idle
+    server_name $domain;
+    root $WEB_ROOT/$domain;
+    ssl_certificate $SSL_DIR/$domain.fullchain.cer;
+    ssl_certificate_key $SSL_DIR/$domain.key;
+    ssl_protocols TLSv1.3;
+    location / { try_files \$uri \$uri/ =404; }
+    location /$service/ {
+        if (\$content_type !~ "^application/grpc") { return 404; }
+        client_max_body_size 0;
+        client_body_timeout 1h;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_pass grpc://127.0.0.1:44222;
     }
 }
 EOF
+}
 
-#5. 清理安装日志
-printr "8. RESTARTING NGINX & CLEANING NGINX INSTALL LOGS"
-systemctl enable nginx
-systemctl restart nginx
-rm -f /tmp/nginx_make*.log 
-
-#6. 安装acme.sh 自动更新tls证书
-printr "9. INSTALLING ACME.SH"
-curl  https://get.acme.sh | sh
-source ~/.bashrc
-
-#6.1 创建证书存放文件夹
-mkdir -p /usr/local/nginx/ssl
-
-#6.2 申请证书
-printr "10. APPLYING ACME CERT"
-/root/.acme.sh/acme.sh --server letsencrypt --issue -d ${PROXY_DOMAIN} --webroot /export/www/${PROXY_DOMAIN}
-
-#6.3 安装证书
-printr "11. INSTALLING ACME CERT"
-/root/.acme.sh/acme.sh --installcert -d ${PROXY_DOMAIN} \
---key-file ${PROXY_DOMAIN_KEY_FILE} \
---fullchain-file ${PROXY_DOMAIN_CERT_FILE} \
---reloadcmd "systemctl restart nginx"
-
-#6.4 自动更新证书
-printr "12. CONFIGURING ACME AUTO UPGRADE"
-/root/.acme.sh/acme.sh  --upgrade  --auto-upgrade
-
-#7. XRAY 安装---------------------------------------------------------------
-#7.1 安装XRAY
-printr "14. INSTALLING XRAY"
-bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" install --version v${XRAY_VERSION};
-
-#7.2 生成服务端配置（单配置文件模式）
-mkdir -p /etc/xray
-cat > /usr/local/etc/xray/config.json << EOF
+render_server() {
+    cat <<EOF
 {
-  "log": {
-    "loglevel": "warning",
-    "access": "/var/log/xray/access.log",
-    "error": "/var/log/xray/error.log",
-    "dnsLog": false
-  },
-  "dns": {},
-  "stats": {},
-  "inbounds": [
-    {
-      "tag": "in-0",
-      "listen": "127.0.0.1",
-      "port": 44222,
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "${UUID}"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "grpc",
-        "grpcSettings": {
-          "serviceName": "${XRAY_PATH}"
-        },
-        "security": "none"
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ]
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "tag": "direct",
-      "settings": {},
-      "protocol": "freedom"
-    },
-    {
-      "tag": "blocked",
-      "settings": {},
-      "protocol": "blackhole"
-    }
-  ],
-  "routing": {
-    "rules": [
-      {
-        "type": "field",
-        "ip": [
-          "geoip:private"
-        ],
-        "outboundTag": "blocked"
-      }
-    ],
-    "domainStrategy": "AsIs"
-  },
-  "policy": {},
-  "reverse": {},
-  "transport": {}
+  "log": {"loglevel": "warning", "access": "none"},
+  "inbounds": [{
+    "listen": "127.0.0.1", "port": 44222, "protocol": "vless",
+    "settings": {"clients": [{"id": "$1"}], "decryption": "none"},
+    "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": "$2"}}
+  }],
+  "outbounds": [{"tag":"direct","protocol":"freedom"}, {"tag":"blocked","protocol":"blackhole"}],
+  "routing": {"rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"blocked"}]}
 }
 EOF
-
-#7.3 更新Nginx的grpc + tls1.3 配置
-printr "15. CONFIGURING NGINX GRPC SETTINGS"
-cp /usr/local/nginx/conf/nginx.conf /usr/local/nginx/conf/nginx.conf.bak_before_xray
-cat > /usr/local/nginx/conf/nginx.conf << EOF
-user  www-data;
-worker_processes  auto;
-error_log  /var/log/nginx/error.log warn; # 使用标准日志路径
-pid        /run/nginx.pid;
-worker_rlimit_nofile 65535;
-
-events {
-    use epoll;
-    worker_connections  8192;
-    multi_accept on;
 }
 
-http {
-    include       mime.types;
-    default_type  application/octet-stream;
-
-    charset utf-8;
-    access_log  off;
-    sendfile        on;
-    tcp_nopush      on;
-    tcp_nodelay     on;
-    keepalive_timeout  60;
-
-    # HTTP 到 HTTPS 跳转 (优化后)
-    server {
-        listen 80;
-        listen [::]:80;
-        server_name ${PROXY_DOMAIN};
-        return 301 https://\$host\$request_uri;
-    }
-
-    #站点配置
-    server {
-        listen 443 ssl default_server;
-        listen [::]:443 ssl ;
-        http2 on; #注意此处为1.26版本以上的nginx语法
-
-        server_name ${PROXY_DOMAIN};
-        root /export/www/${PROXY_DOMAIN};
-        index index.htm index.html;
-      
-        ssl_certificate       ${PROXY_DOMAIN_CERT_FILE};
-        ssl_certificate_key   ${PROXY_DOMAIN_KEY_FILE};
-
-        # 协议版本：明确指定只使用 TLSv1.3，使用指定的密码套件
-        ssl_protocols TLSv1.3;
-        ssl_ciphers 'ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256';
-        ssl_prefer_server_ciphers on;
-        ssl_session_timeout 1d;
-        ssl_session_cache shared:SSL:10m;
-
-        resolver 8.8.8.8 8.8.4.4 valid=300s;
-        resolver_timeout 5s;
-
-        # 4. HSTS (HTTP Strict Transport Security)  强烈推荐，强制浏览器只使用 HTTPS。 警告：请确保全站已准备好纯 HTTPS。
-        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
-
-        location / {
-            try_files \$uri \$uri/ =404;
-        }
-
-        location /${XRAY_PATH} {
-            # 检查请求类型，增加安全性
-            if (\$content_type !~ "application/grpc") {
-              return 404;
-            }
-            client_max_body_size 0;
-
-            grpc_pass grpc://127.0.0.1:44222;
-        }
-      }
-}
-EOF
-
-#7.4 更新服务端的geosite文件
-printr "16. UPDATING XRAY GEOSITE"
-# 下载 geoip.dat 和 geosite.dat 文件
-wget -c ${GEO_FILES_DOWNLOAD}/geosite.dat -O /tmp/geosite.dat
-wget -c ${GEO_FILES_DOWNLOAD}/geoip.dat -O /tmp/geoip.dat
-
-# 备份
-cp /usr/local/share/xray/geosite.dat /usr/local/share/xray/geosite.dat.bak
-cp /usr/local/share/xray/geoip.dat /usr/local/share/xray/geoip.dat.bak
-
-# 更新
-mv /tmp/geoip.dat /usr/local/share/xray/geoip.dat
-mv /tmp/geosite.dat /usr/local/share/xray/geosite.dat
-
-#7.5 重启nginx
-printr "17. RESTARTING NGINX"
-systemctl restart nginx
-
-#7.6 客户端配置
-printr "18. GENERATING CLIENT CONFIGURATION"
-cat > /tmp/${PROXY_DOMAIN}.json << EOF
+render_client() {
+    cat <<EOF
 {
-  "inbounds": [
-    {
-      "port": 10808,
-      "protocol": "socks",
-      "settings": {
-        "auth": "noauth",
-        "udp": true
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "vless",
-      "settings": {
-        "vnext": [
-          {
-            "address": "${PROXY_DOMAIN}",
-            "port": 443,
-            "users": [
-              {
-                "id": "${UUID}",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "grpc",
-        "security": "tls",
-        "tlsSettings": {
-          "serverName": "${PROXY_DOMAIN}",
-          "fingerprint": "chrome"
-        },
-        "grpcSettings": {
-          "serviceName": "${XRAY_PATH}"
-        }
-      }
-    },
-    {
-      "protocol": "freedom",
-      "tag": "direct"
-    },
-    {
-      "protocol": "blackhole",
-      "tag": "blocked"
-    }
-  ],
-  "routing": {
-    "domainStrategy": "IPOnDemand",
-    "rules": [
-      {
-        "type": "field",
-        "ip": ["geoip:private"],
-        "outboundTag": "direct"
-      }
-    ]
-  }
+  "inbounds": [{"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"auth":"noauth","udp":true}}],
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {"vnext":[{"address":"$1","port":443,"users":[{"id":"$2","encryption":"none"}]}]},
+    "streamSettings": {"network":"grpc","security":"tls","tlsSettings":{"serverName":"$1","fingerprint":"chrome"},"grpcSettings":{"serviceName":"$3"}}
+  }, {"tag":"direct","protocol":"freedom"}, {"tag":"blocked","protocol":"blackhole"}],
+  "routing": {"domainStrategy":"IPOnDemand","rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"direct"}]}
 }
 EOF
+}
 
-#7.7 自定义xray-daemon
-printr "19. STARTING XRAY"
-#备用启动命令： nohup /usr/local/bin/xray --config=/usr/local/etc/xray/config.json 2>&1 & >> /dev/null
-if [[ -f "/etc/systemd/system/xray.service" ]]; then
-    mv /etc/systemd/system/xray.service /etc/systemd/system/xray.service.bak
-fi
+nginx_config_ok() {
+    local result
+    if ! result=$(nginx -t 2>&1) || [[ $result == *'conflicting server name'* ]]; then
+        log "$result"; report_ipv6_listeners; return 1
+    fi
+}
 
-cat > /etc/systemd/system/xray.service << EOF
-[Unit]
-Description=Xray Service
-After=network.target nss-lookup.target
+restore_config() {
+    local backup=$1 target=$2
+    if [[ -f $backup ]]; then cp -p -- "$backup" "$target"; else rm -f -- "$target"; fi
+}
 
-[Service]
-User=nobody
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
-Restart=on-failure
-RestartPreventExitStatus=23
-LimitNPROC=10000
-LimitNOFILE=1000000
+activate_config() {
+    local service=$1 candidate=$2 target=$3 mode=$4 action=$5 backup staged active=false
+    [[ ! -L $target && ( ! -e $target || -f $target ) ]] || { log "拒绝替换 $target"; return 1; }
+    backup=$(mktemp -d "$WORK_DIR/$service.XXXXXXXX") || return 1
+    if [[ -f $target ]]; then cp -p -- "$target" "$backup/previous" || return 1; fi
+    staged=$(mktemp "${target%/*}/.impatriot.XXXXXXXX") || return 1
+    install -m "$mode" "$candidate" "$staged" || return 1
+    if [[ $service == xray ]]; then chown xray:xray "$staged" || return 1; fi
+    if systemctl is-active --quiet "$service"; then active=true; else action=start; fi
+    mv -f -- "$staged" "$target" || return 1
+    if [[ $service == nginx ]] && ! nginx_config_ok; then
+        restore_config "$backup/previous" "$target" || log "配置恢复失败，备份在 $backup"
+        return 1
+    fi
+    if systemctl "$action" "$service" && systemctl is-active --quiet "$service"; then return 0; fi
+    if [[ $service == nginx ]]; then report_ipv6_listeners; fi
+    restore_config "$backup/previous" "$target" || { log "配置恢复失败，备份在 $backup"; return 1; }
+    if $active; then
+        if systemctl is-active --quiet "$service"; then systemctl "$action" "$service" || log "请检查 $service 的运行状态。"
+        else systemctl start "$service" || log "请检查 $service 的运行状态。"; fi
+    else
+        systemctl stop "$service" || log "请检查 $service 的运行状态。"
+    fi
+    return 1
+}
 
-[Install]
-WantedBy=multi-user.target
-EOF
+apply_nginx() { activate_config nginx "$1" "$2" 644 reload; }
+apply_xray() {
+    "$XRAY_BIN" run -test -config "$1" || return 1
+    activate_config xray "$1" "$2" 640 restart
+}
 
-#7.8 启动xray（指定单配置文件模式）
-systemctl enable xray
-systemctl daemon-reload
-systemctl start xray
+install_cert() {
+    local domain=$1 email=$2 acme=/root/.acme.sh/acme.sh
+    if [[ ! -x $acme ]]; then
+        curl -fsSL https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh -o "$WORK_DIR/install-acme.sh"
+        HOME=/root sh "$WORK_DIR/install-acme.sh" --install-online --accountemail "$email"
+    fi
+    "$acme" --issue --server letsencrypt -d "$domain" --webroot "$WEB_ROOT/$domain" --accountemail "$email"
+    mkdir -p "$SSL_DIR"
+    install -m 600 /dev/null "$SSL_DIR/$domain.key"
+    "$acme" --install-cert -d "$domain" --key-file "$SSL_DIR/$domain.key" \
+        --fullchain-file "$SSL_DIR/$domain.fullchain.cer" --reloadcmd '/usr/sbin/nginx -t && systemctl reload nginx'
+}
 
-#7.9 首次启动检测
-printr "20. FIRST TIME START CHECKING"
-sleep 3  # 等待几秒钟让xray服务启动
-if systemctl is-active --quiet xray; then
-  echo -e "${GREEN}xray启动成功 (Xray service started successfully)${PLAIN}" 1>&2
-else
-  echo -e "${RED}xray启动失败，请检查日志 (Xray service failed to start, check logs)${PLAIN}" 1>&2
-  journalctl -u xray --no-pager -n 50 # 显示最近50行日志
-  exit 1;
-fi
+configure_timezone() {
+    local target=Asia/Shanghai current
+    current=$(timedatectl show --property=Timezone --value) || die '无法读取系统时区。'
+    if [[ $current != "$target" ]]; then
+        timedatectl set-timezone "$target" || die "无法设置系统时区为 ${target}。"
+        log "系统时区已从 $current 改为 ${target}。"
+    fi
+}
 
-#8. 优化
-printr "20. SYSTEM PARAM OPTIMIZATION"
-cat > /etc/sysctl.d/default.conf << EOF
-# 最大打开文件
-fs.file-max = 65535
-# 最大读取缓冲区
-net.core.rmem_max = 67108864
-# 最大写入缓冲区
-net.core.wmem_max = 67108864
-# 默认读取缓冲区
-net.core.rmem_default = 65536
-# 默认写入缓冲区
-net.core.wmem_default = 65536
-# 最大处理器输入队列
-net.core.netdev_max_backlog = 4096
-# 最大积压量
-net.core.somaxconn = 4096
+enable_bbr() {
+    local file=/etc/sysctl.d/99-bbr.conf cc=net.ipv4.tcp_congestion_control q=net.core.default_qdisc old_cc old_q
+    if ! old_cc=$(sysctl -n "$cc") || ! old_q=$(sysctl -n "$q"); then log '无法读取内核参数，跳过 BBR。'; return 0; fi
+    if [[ $old_cc == bbr && $old_q == fq ]] || exists "$file"; then log '保留已有 BBR 设置。'; return 0; fi
+    if ! sysctl -w "$cc=bbr" >/dev/null; then log '内核未启用 BBR，保留原算法。'; return 0; fi
+    if ! sysctl -w "$q=fq" >/dev/null; then
+        sysctl -w "$cc=$old_cc" >/dev/null || log "请检查 $cc。"
+        log '未能启用 fq，跳过 BBR 持久化。'; return 0
+    fi
+    (set -C; printf '%s = bbr\n%s = fq\n' "$cc" "$q" > "$file") || log 'BBR + fq 已生效，但持久化失败。'
+}
 
-# 抵御 SYN 洪水攻击
-net.ipv4.tcp_syncookies = 1
-# 安全时重用 timewait 套接字
-net.ipv4.tcp_tw_reuse = 1
-# 关闭快速 timewait 套接字回收
-net.ipv4.tcp_tw_recycle = 0
-# FIN 超时时间
-net.ipv4.tcp_fin_timeout = 30
-# keepalive 间隔时间
-net.ipv4.tcp_keepalive_time = 1200
-# 出站端口范围
-net.ipv4.ip_local_port_range = 10000 65000
-# 最大 SYN 积压
-net.ipv4.tcp_max_syn_backlog = 4096
-# 由系统同时持有的最大 timewait 套接字
-net.ipv4.tcp_max_tw_buckets = 5000
-# 开启 TCP Fast Open
-net.ipv4.tcp_fastopen = 3
-# TCP 接收缓冲区
-net.ipv4.tcp_rmem = 4096 87380 67108864
-# TCP 写入缓冲区
-net.ipv4.tcp_wmem = 4096 65536 67108864
-# 开启 MTU 探测
-net.ipv4.tcp_mtu_probing = 1
+wait_xray_listener() {
+    local attempt listeners
+    for ((attempt=0; attempt<=10; attempt++)); do
+        systemctl is-active --quiet xray || die 'Xray 服务已退出，请检查 journalctl -u xray。'
+        listeners=$(ss -H -ltn 'sport = :44222') || die '无法查询 TCP 44222 监听状态。'
+        if [[ -n $listeners ]]; then
+            [[ $(awk '{print $4}' <<< "$listeners") == 127.0.0.1:44222 ]] || die 'Xray 未按预期仅监听 127.0.0.1:44222。'
+            return 0
+        fi
+        if (( attempt < 10 )); then sleep 1; fi
+    done
+    die '等待 10 秒后 Xray 仍未监听 127.0.0.1:44222，请检查 journalctl -u xray。'
+}
 
-# 开启忽略 ICMP 请求
-#net.ipv4.icmp_echo_ignore_all = 1
+verify_local() {
+    local domain=$1 http_version
+    systemctl is-active --quiet nginx || die 'Nginx 服务未运行。'
+    wait_xray_listener
+    http_version=$(curl -fsS --max-time 10 --retry 3 --retry-delay 1 --retry-all-errors --noproxy '*' --tlsv1.3 --http2 --resolve "$domain:443:127.0.0.1" \
+        "https://$domain/" -o "$WORK_DIR/served.html" -w '%{http_version}')
+    [[ $http_version == 2 ]] || die 'HTTPS 未协商到 gRPC 所需的 HTTP/2。'
+    cmp -s "$WEB_ROOT/$domain/index.html" "$WORK_DIR/served.html" || die '该域名实际返回的首页与部署文件不符。'
+}
 
-# 适用于高延迟网络
-#net.ipv4.tcp_congestion_control = hybla
+export_client() {
+    local domain=$1 uuid=$2 service=$3 link
+    install -d -m 700 "$CLIENT_DIR"
+    install -m 600 "$WORK_DIR/client.json" "$CLIENT_DIR/$domain.json"
+    log "客户端配置：$CLIENT_DIR/$domain.json"
+    link="vless://$uuid@$domain:443?encryption=none&security=tls&type=grpc&serviceName=$service&sni=$domain"
+    printf 'Shadowrocket 导入链接：\n%s\n' "$link"
+    printf %s "$link" | qrencode -t UTF8 -m 2 -o -
+}
 
-# 对于低延迟网络，用 cubic 代替
-#net.ipv4.tcp_congestion_control = cubic
+main() {
+    if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; return; fi
+    (( $# == 0 || $# == 2 )) || { usage >&2; exit 2; }
+    check_host
+    local domain email uuid service site
+    if (( $# == 2 )); then domain=$1; email=$2; else
+        read -rp '请输入已解析到此 VPS 的域名：' domain
+        read -rp '请输入证书联系邮箱：' email
+    fi
+    domain=${domain,,}
+    validate_inputs "$domain" "$email"
+    exec 9>/run/impatriot-xray.lock
+    flock -n 9 || die '已有部署进程在运行。'
+    check_fresh_install "$domain"
+    WORK_DIR=$(mktemp -d /root/.impatriot-xray.XXXXXXXX)
+    LOG_FILE=/var/log/xray_deploy.log
+    trap finish EXIT
+    log '检查监听端口，安装发行版依赖。'
+    apt-get update
+    if ! command -v ss >/dev/null; then apt-get install -y --no-install-recommends iproute2; fi
+    check_ports
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-install-recommends nginx ca-certificates curl openssl unzip cron logrotate qrencode dnsutils procps tzdata; then
+        report_ipv6_listeners
+        die 'apt 安装依赖失败，请核对上方软件包及监听配置诊断。'
+    fi
+    configure_timezone
+    systemctl enable --now cron
+    systemctl enable nginx
+    local addresses
+    addresses=$(dig +short "$domain" A; dig +short "$domain" AAAA)
+    [[ -n $addresses ]] || die "未查到域名 $domain 的 DNS 记录。"
+    uuid=$(< /proc/sys/kernel/random/uuid)
+    service=$(openssl rand -hex 8)
+    site="$NGINX_CONF_DIR/conf.d/$domain.conf"
 
-# BBR
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-EOF
-/usr/sbin/sysctl --system
+    log '配置域名的 HTTP 站点并申请证书。'
+    install -d -m 755 "$WEB_ROOT/$domain" "$WEB_ROOT/$domain/.well-known/acme-challenge"
+    if ! curl -fsSL 'https://raw.githubusercontent.com/ummmme/impatriot/master/404/0.html' -o "$WORK_DIR/index.html"; then
+        printf '<h1>404 Not Found</h1>\n' > "$WORK_DIR/index.html"
+    fi
+    sed "s/domainName/$domain/g" "$WORK_DIR/index.html" > "$WEB_ROOT/$domain/index.html"
+    chmod 644 "$WEB_ROOT/$domain/index.html"
+    render_nginx "$domain" > "$WORK_DIR/http.conf"
+    apply_nginx "$WORK_DIR/http.conf" "$site"
+    install_cert "$domain" "$email"
 
-#8.2 增加文件描述符限制, <所有用户> <软限制和硬限制> <文件描述符> <整型数值>
-printr "21. FINISHING INSTALL, ENJOY!"
-mkdir -p /etc/security/limits.d
-echo "* - nofile 65535" > /etc/security/limits.d/default.conf;
-ulimit -n 65535
+    log '安装官方 Xray 稳定版，校验服务端和客户端配置。'
+    curl -fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh -o "$WORK_DIR/install-xray.sh"
+    bash "$WORK_DIR/install-xray.sh" install --manually-restart-later
+    chown -R xray:xray "$XRAY_CONF_DIR" /var/log/xray
+    render_server "$uuid" "$service" > "$WORK_DIR/server.json"
+    render_client "$domain" "$uuid" "$service" > "$WORK_DIR/client.json"
+    "$XRAY_BIN" run -test -config "$WORK_DIR/client.json"
+    enable_bbr
+    apply_xray "$WORK_DIR/server.json" "$XRAY_CONF_DIR/config.json"
+    systemctl enable xray
+    render_nginx "$domain" "$service" > "$WORK_DIR/https.conf"
+    apply_nginx "$WORK_DIR/https.conf" "$site"
+    verify_local "$domain"
 
-#9. 生成配置与二维码
-V_VERSION=$(/usr/local/bin/xray version  | grep V2Ray  |   awk '{print  $2}');
-cat 1>&2 <<EOF
-*-----------------------------------------------------------------------
-INFO：XRAY 已经安装并配置完毕，你可以将客户端配置文件：/tmp/${PROXY_DOMAIN}.json 下载至本地导入到客户端使用
-INFO：服务端XRAY版本为：${V_VERSION}，请注意客户端版本是否匹配
-INFO：请打开浏览器访问 https://${PROXY_DOMAIN} ，若可以正常访问表示安装正常
-*-----------------------------------------------------------------------
-EOF
+    log '本机已验证服务、监听和 HTTPS 证书/首页。'
+    export_client "$domain" "$uuid" "$service"
+}
 
-echo -e "${GREEN}或者你可以使用客户端扫描以下二维码（截图后在客户端内导入也可）。${PLAIN}"
-VLESS_LINK="vless://${UUID}@${PROXY_DOMAIN}:443?encryption=none&security=tls&type=grpc&serviceName=${XRAY_PATH}&sni=${PROXY_DOMAIN}"
-
-# --- 输出结果 ---
-echo "===================================================================="
-echo " VLESS + gRPC + TLS1.3 配置信息"
-echo "===================================================================="
-echo "  地址 (Address):    ${PROXY_DOMAIN}"
-echo "  端口 (Port):       443"
-echo "  用户ID (UUID):     ${UUID}"
-echo "  传输协议 (Network):  grpc"
-echo "  gRPC服务名 (ServiceName): ${XRAY_PATH}"
-echo "  底层传输安全 (Security): tls1.3"
-echo "--------------------------------------------------------------------"
-echo "  VLESS 链接 (复制到剪贴板后在客户端内导入):"
-echo "  ${VLESS_LINK}"
-echo "--------------------------------------------------------------------"
-echo "  使用客户端扫描以下二维码（截图后在客户端内导入也可）:"
-echo ""
-# 使用 qrencode 生成二维码并显示在终端
-# -t UTF8: 使用 UTF-8 字符块来绘制二维码，适配大多数现代终端
-# -m 2: 设置二维码边缘的空白边距为2个字符块
-qrencode -t UTF8 -m 2 "${VLESS_LINK}"
-echo "===================================================================="
-systemctl restart xray
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
